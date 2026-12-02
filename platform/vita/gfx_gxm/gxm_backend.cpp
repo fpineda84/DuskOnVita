@@ -25,6 +25,7 @@
 #include "gxm_state.hpp"
 #include "gxm_timing.hpp"
 #include "texture_bind_cache.hpp"
+#include "material_fast.hpp"
 #include "runtime/telemetry.hpp"
 #include "ui/startup_canvas.hpp"
 #include "ui/startup_screen.hpp"
@@ -717,10 +718,12 @@ struct Program {
     std::array<UniformRef,4> uniforms{};         // proj_rows, regs, konst, fog
     std::array<UniformRef,11> vertexUniforms{};  // pn_pos .. texgen_rows
     std::array<int,8> textureIndex{{-1,-1,-1,-1,-1,-1,-1,-1}};
+    twv::gxm::ActiveTextureUnits activeTextureUnits; // same ascending unit order; no empty-slot scans
     std::vector<Attribute> attributes;
     std::vector<uint8_t> vertexDefaults,fragmentDefaults;
     std::vector<VertexVariant> vertexVariants;
     std::vector<FragmentVariant> fragmentVariants;
+    uint32_t lastVertexVariant=twv::gxm::NoVariant,lastFragmentVariant=twv::gxm::NoVariant;
     int discard=-1;uint32_t fragmentBytes=0; // GPU split receipts: alpha test, GXP size (on first use)
     // --vita-gxm-uniform-direct: byte offset of each default-buffer uniform in its stage's buffer and
     // the floats it holds (uniforms, then vertexUniforms), checked against sceGxmSetUniformDataF when
@@ -780,6 +783,7 @@ bool uniformDirect=false,uniformDirectVerify=false;
 bool drawSplit=false;
 uint64_t splitDraws=0,splitVariantsUs=0,splitStateUs=0,splitUniformsUs=0,splitTexturesUs=0,splitDrawUs=0;
 uint64_t directDraws=0,directBytes=0,directFallbackPrograms=0,directFallbackDraws=0,directChecks=0,directMismatches=0;
+uint64_t materialVertexHintHits=0,materialFragmentHintHits=0,materialAbsentTextureSlots=0;
 // --vita-gxm-uniform-direct. True when sceGxmSetUniformDataF stores this uniform's floats unchanged
 // at its resource index (32-bit words) in a default buffer of `bytes` bytes and touches nothing else,
 // for the whole uniform and for a leading part of it: a draw may then write those floats itself.
@@ -806,8 +810,10 @@ bool describe_program(Program& p) {
     for(int i=0;i<8;++i) {
         char name[16];std::snprintf(name,sizeof name,"tex%d",i);
         const auto* param=sceGxmProgramFindParameterByName(p.fs->program(),name);
-        if(param && sceGxmProgramParameterGetCategory(param)==SCE_GXM_PARAMETER_CATEGORY_SAMPLER)
+        if(param && sceGxmProgramParameterGetCategory(param)==SCE_GXM_PARAMETER_CATEGORY_SAMPLER) {
             p.textureIndex[i]=int(sceGxmProgramParameterGetResourceIndex(param));
+            p.activeTextureUnits.add(i);
+        }
     }
     const auto* vs=p.vs->program();
     const unsigned count=sceGxmProgramGetParameterCount(vs);
@@ -874,11 +880,16 @@ SceGxmAttributeFormat attribute_format(uint8_t format) {
 }
 const VertexVariant* vertex_variant(Program& p,const TwvVitaDrawState& s) {
     const auto& layout=s.vertex_layout;
+    const uint32_t oldHint=p.lastVertexVariant;
+    const uint32_t found=twv::gxm::find_vertex_variant(p.vertexVariants,oldHint,s);
+    if(found!=twv::gxm::NoVariant) {
+        if(found==oldHint)++materialVertexHintHits;
+        p.lastVertexVariant=found;
+        return &p.vertexVariants[found];
+    }
     std::array<uint8_t,TwvVertexAttributeCount> formats{},counts{};
     std::memcpy(formats.data(),s.vertex_formats,formats.size());
     std::memcpy(counts.data(),s.vertex_counts,counts.size());
-    for(const auto& v:p.vertexVariants)
-        if(std::memcmp(&v.layout,&layout,sizeof layout)==0 && v.formats==formats && v.counts==counts)return &v;
     SceGxmVertexAttribute attributes[16];SceGxmVertexStream streams[2];
     unsigned n=0;bool generic=false,packed=false;
     for(const auto& a:p.attributes) {
@@ -904,11 +915,18 @@ const VertexVariant* vertex_variant(Program& p,const TwvVitaDrawState& s) {
            "CreateVertexProgram"))return nullptr;
     ++vertexVariants;if(generic)++genericAttributeVariants;if(packed)++packedVariants;
     p.vertexVariants.push_back({layout,formats,counts,program,generic});
+    p.lastVertexVariant=uint32_t(p.vertexVariants.size()-1);
     return &p.vertexVariants.back();
 }
 SceGxmFragmentProgram* fragment_variant(Program& p,const BlendKey& key) {
     const uint32_t packed=key.packed();
-    for(const auto& f:p.fragmentVariants)if(f.blend==packed)return f.program;
+    const uint32_t oldHint=p.lastFragmentVariant;
+    const uint32_t found=twv::gxm::find_fragment_variant(p.fragmentVariants,oldHint,packed);
+    if(found!=twv::gxm::NoVariant) {
+        if(found==oldHint)++materialFragmentHintHits;
+        p.lastFragmentVariant=found;
+        return p.fragmentVariants[found].program;
+    }
     SceGxmBlendInfo blend{};
     blend.colorMask=key.colorMask;blend.colorFunc=key.colorFunc;blend.alphaFunc=key.alphaFunc;
     blend.colorSrc=key.colorSrc;blend.colorDst=key.colorDst;blend.alphaSrc=key.alphaSrc;blend.alphaDst=key.alphaDst;
@@ -917,6 +935,7 @@ SceGxmFragmentProgram* fragment_variant(Program& p,const BlendKey& key) {
            SCE_GXM_MULTISAMPLE_NONE,&blend,p.vs->program(),&program),"CreateFragmentProgram"))return nullptr;
     ++fragmentVariants;
     p.fragmentVariants.push_back({packed,program});
+    p.lastFragmentVariant=uint32_t(p.fragmentVariants.size()-1);
     return program;
 }
 
@@ -1540,6 +1559,9 @@ void gxm_report() {
     if(compilerReloads.failEvery)twv::vita::telemetryEvent("gxm_compiler_injected_failures",compilerReloads.injected);
     twv::vita::telemetryEvent("gxm_vertex_programs",vertexVariants);
     twv::vita::telemetryEvent("gxm_fragment_programs",fragmentVariants);
+    twv::vita::telemetryEvent("gxm_material_vertex_hint_hits",materialVertexHintHits);
+    twv::vita::telemetryEvent("gxm_material_fragment_hint_hits",materialFragmentHintHits);
+    twv::vita::telemetryEvent("gxm_material_absent_texture_slots",materialAbsentTextureSlots);
     twv::vita::telemetryEvent("gxm_generic_attribute_programs",genericAttributeVariants);
     twv::vita::telemetryEvent("gxm_uniform_reserve_failures",uniformReserveFailures);
     twv::vita::telemetryEvent("gxm_draws_skipped",drawsSkipped);
@@ -1871,7 +1893,9 @@ void gxm_draw(const TwvVitaDrawState* s,const void* v,uint32_t count,const uint1
         }
     }
     if(drawSplit)splitAt[3]=twv::vita::processTimeUs();
-    for(unsigned i=0;i<8;++i)if(p.textureIndex[i]>=0) {
+    materialAbsentTextureSlots+=8-p.activeTextureUnits.count;
+    for(unsigned active=0;active<p.activeTextureUnits.count;++active) {
+        const unsigned i=p.activeTextureUnits.units[active];
         Texture* t=find_texture(s->textures[i]);
         if(!t){t=&missingTexture;++missingTextureBinds;}
         SceGxmTexture texture=t->gxm;

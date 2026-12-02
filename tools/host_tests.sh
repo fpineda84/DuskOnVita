@@ -761,6 +761,10 @@ fi
 ${CXX:-g++} -std=c++20 -O2 -Wall -Wextra -Werror -I "$repo/platform/vita" \
   "$repo/tests/texture_bind_cache_test.cpp" -o "$out/texture_bind_cache_test"
 "$out/texture_bind_cache_test"
+# Stage 3 GXM shader-variant hint and compact sampler iteration; no VitaSDK required.
+${CXX:-g++} -std=c++20 -O2 -Wall -Wextra -Werror -I "$repo/platform/vita" \
+  "$repo/tests/material_fast_test.cpp" -o "$out/material_fast_test"
+"$out/material_fast_test"
 # The draw merge's hold (gfx_vgl/draw_merge.hpp, --vita-gxm-draw-merge): every quad and triangle
 # reaches the backend once, in order, with its state and sampler-unit requests.
 ${CXX:-g++} -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined   -I "$repo/platform/vita" "$repo/tests/draw_merge_test.cpp" -o "$out/draw_merge_test"
