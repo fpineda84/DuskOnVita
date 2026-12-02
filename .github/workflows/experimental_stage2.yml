@@ -1,0 +1,43 @@
+name: DuskOnVita texture bind cache experiment
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-vita:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Check out source and required submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+      - name: Install build prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y rsync patch curl unzip git python3
+      - name: Prepare pinned VitaSDK image
+        run: docker pull vitasdk/vitasdk@sha256:8227da1b596d981f4513cd9b36bda1e43857f6dae5bcf4312c1cd40167f7d9bb
+      - name: Build DuskOnVita performance VPK
+        env:
+          TWV_JOBS: "3"
+          TWV_WORK: ${{ runner.temp }}/twilight-vita-perf-work
+        run: bash tools/vita_perf_build.sh
+      - name: Upload experimental VPK
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: DuskOnVita-TextureBindCache-Experimental
+          path: build-vita-perf/twilight_vita.vpk
+          if-no-files-found: error
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: DuskOnVita-Stage2-Build-Log
+          path: build-vita-perf/logs/build.log
+          if-no-files-found: ignore

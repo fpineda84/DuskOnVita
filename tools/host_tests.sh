@@ -757,6 +757,10 @@ if setarch "$(uname -m)" -R true 2>/dev/null; then
 else
   "$out/submit_queue_test_tsan"
 fi
+# GXM texture descriptor bind cache: exact per-slot state, SDK-free.
+${CXX:-g++} -std=c++20 -O2 -Wall -Wextra -Werror -I "$repo/platform/vita" \
+  "$repo/tests/texture_bind_cache_test.cpp" -o "$out/texture_bind_cache_test"
+"$out/texture_bind_cache_test"
 # The draw merge's hold (gfx_vgl/draw_merge.hpp, --vita-gxm-draw-merge): every quad and triangle
 # reaches the backend once, in order, with its state and sampler-unit requests.
 ${CXX:-g++} -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined   -I "$repo/platform/vita" "$repo/tests/draw_merge_test.cpp" -o "$out/draw_merge_test"

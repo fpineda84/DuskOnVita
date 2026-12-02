@@ -118,6 +118,16 @@ int main() {
                dv.features==(GpuOptions::FeatureDrawMerge|GpuOptions::FeatureDrawMergeVerify));
         GpuOptions dn;assert(dn.consume("--vita-gxm-draw-merge=off")==1 && dn.features==0 && dn.any());
         assert(GpuOptions{}.consume("--vita-gxm-draw-merge=yes")==-1 && GpuOptions{}.consume("--vita-gxm-draw-merge")==0);
+        // Texture bind cache: opt-in GXM-only enhancement, not a renderer choice.
+        GpuOptions tb;
+        assert(tb.consume("--vita-gxm-texture-bind-cache=on")==1 &&
+               tb.features==GpuOptions::FeatureTextureBindCache && tb.any());
+        assert(!tb.any_choice() && !tb.consistent() &&
+               tb.consume("--vita-gxm-texture-bind-cache=on")==-1);
+        assert(tb.consume("--vita-gpu=gxm")==1 && tb.consistent());
+        GpuOptions to;
+        assert(to.consume("--vita-gxm-texture-bind-cache=off")==1 && to.features==0);
+        assert(GpuOptions{}.consume("--vita-gxm-texture-bind-cache=yes")==-1);
         // The draw split is a diagnostic: GXM only, once, never a choice.
         GpuOptions ds;
         assert(ds.consume("--vita-gxm-draw-split=on")==1 && ds.features==GpuOptions::FeatureDrawSplit && ds.any());

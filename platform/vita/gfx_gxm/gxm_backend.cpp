@@ -24,6 +24,7 @@
 #include "gxm_shader_cache.hpp"
 #include "gxm_state.hpp"
 #include "gxm_timing.hpp"
+#include "texture_bind_cache.hpp"
 #include "runtime/telemetry.hpp"
 #include "ui/startup_canvas.hpp"
 #include "ui/startup_screen.hpp"
@@ -1006,6 +1007,9 @@ struct Shadow {
     uint32_t cull=0,depthFunc=0,depthWrite=0;
     const SceGxmVertexProgram* vertex=nullptr;const SceGxmFragmentProgram* fragment=nullptr;
 } shadow;
+// Active only with --vita-gxm-texture-bind-cache=on. Conservative invalidations
+// occur on scene/program changes and texture lifetime changes.
+twv::gxm::TextureBindCache<SceGxmTexture,16> textureBinds;
 void set_viewport(const Viewport& v) {
     if(shadow.valid && std::memcmp(&v,&shadow.viewport,sizeof v)==0)return;
     const auto s=scale_viewport(v,renderScaleX,renderScaleY);
@@ -1061,6 +1065,7 @@ void set_programs(const SceGxmVertexProgram* vertex,const SceGxmFragmentProgram*
         sceGxmSetVertexProgram(ctx,vertex);shadow.vertex=vertex;reservedVertexProgram=nullptr;boundBuffer1=nullptr;
     }
     if(!shadow.valid || fragment!=shadow.fragment) {
+        textureBinds.reset(); // conservative: don't rely on texture state across program changes
         sceGxmSetFragmentProgram(ctx,fragment);shadow.fragment=fragment;reservedFragmentProgram=nullptr;
         boundFragmentBuffer1=nullptr;
     }
@@ -1280,6 +1285,8 @@ int gxm_init() {
         if(!timingOn){++errors;twv::vita::telemetryText("gxm_error","GPU timing monitor thread");}
         twv::vita::telemetryEvent("gxm_gpu_timing",timingOn);
     }
+    textureBinds.enable((twv_gpu_features()&TwvGpuFeatureTextureBindCache)!=0);
+    twv::vita::telemetryEvent("gxm_texture_bind_cache",textureBinds.enabled()?1:0);
     uniformReuse=(twv_gpu_features()&TwvGpuFeatureUniformReuse)!=0;
     if(uniformReuse)twv::vita::telemetryEvent("gxm_uniform_reuse",1);
     drawSplit=(twv_gpu_features()&TwvGpuFeatureDrawSplit)!=0;
@@ -1418,7 +1425,7 @@ void gxm_begin() {
     frameScene=0;frameDraws=0;
     if(!ok(sceGxmBeginScene(ctx,0,target,nullptr,nullptr,displaySync[backBuffer],&displaySurface[backBuffer],
                             frameSplits>1?&depthFirst:&depthSurface),"sceGxmBeginScene"))return;
-    inScene=true;shadow.valid=false;uniform_reservations_end();
+    inScene=true;shadow.valid=false;textureBinds.reset();uniform_reservations_end();
     // Physical pillarbox and depth reset, as the vitaGL backend's full-screen glClear.
     draw_clear(0,0,0,1,1.f,7,0,0,DisplayWidth,DisplayHeight);
 }
@@ -1501,6 +1508,10 @@ void gxm_report() {
     twv::vita::telemetryEvent("gxm_texture_copy_bytes",textureCopyBytes);
     twv::vita::telemetryEvent("gxm_texture_retired_pending",retiredTextureMemory.pending());
     twv::vita::telemetryEvent("gxm_missing_texture_binds",missingTextureBinds);
+    if(textureBinds.enabled()) {
+        twv::vita::telemetryEvent("gxm_texture_bind_requests",textureBinds.requests());
+        twv::vita::telemetryEvent("gxm_texture_bind_skipped",textureBinds.skipped());
+    }
     twv::vita::telemetryEvent("gxm_stage_compiles",stageCompiles);
     twv::vita::telemetryEvent("gxm_stage_disk_hits",stageDiskHits);
     twv::vita::telemetryEvent("gxm_stage_disk_rejects",stageDiskRejects);
@@ -1732,7 +1743,7 @@ void split_scene() {
     ++frameScene;rec.main.scenes=frameScene+1;
     inScene=ok(sceGxmBeginScene(ctx,0,target,nullptr,nullptr,displaySync[backBuffer],&displaySurface[backBuffer],&depthNext),
                "sceGxmBeginScene split");
-    shadow.valid=false;uniform_reservations_end();
+    shadow.valid=false;textureBinds.reset();uniform_reservations_end();
     if(!inScene) { // not expected with these surfaces: drop the frame, never leave its fence unwritten
         splitScenes=0;frameSplits=1;sceGxmFinish(ctx);
         notifications[frame%FrameRing::Slots]=unsigned(frame);
@@ -1866,7 +1877,8 @@ void gxm_draw(const TwvVitaDrawState* s,const void* v,uint32_t count,const uint1
         SceGxmTexture texture=t->gxm;
         const auto params=(samplerMask&(1u<<i))?unitParams[i]:t->object;
         apply_sampler(texture,sampler_words(params.min,params.mag,params.s,params.t),t->levels);
-        sceGxmSetFragmentTexture(ctx,unsigned(p.textureIndex[i]),&texture);
+        if(!textureBinds.enabled() || textureBinds.should_bind(unsigned(p.textureIndex[i]),texture))
+            sceGxmSetFragmentTexture(ctx,unsigned(p.textureIndex[i]),&texture);
         t->lastUse=frameSerial;
     }
     if(drawSplit)splitAt[4]=twv::vita::processTimeUs();
@@ -1897,6 +1909,7 @@ uint32_t gxm_texture_static_rgba(uint32_t width,uint32_t height,uint32_t levels,
     return create_texture(width,height,levels,static_cast<const unsigned char*>(bytes));
 }
 void gxm_texture_write(uint32_t id,uint32_t level,uint32_t width,uint32_t height,const void* rgba) {
+    textureBinds.reset();
     Texture* t=find_texture(id);
     if(!t || !rgba)return;
     if(t->lastUse>completedFrame) {
@@ -1913,12 +1926,14 @@ void gxm_texture_write(uint32_t id,uint32_t level,uint32_t width,uint32_t height
     write_level(*t,level,width,height,static_cast<const unsigned char*>(rgba));
 }
 void gxm_texture_delete(uint32_t id) {
+    textureBinds.reset();
     Texture* t=find_texture(id);
     if(!t)return;
     retire_texture_memory(*t);
     *t=Texture{};freeTextureIds.push_back(id);
 }
 void gxm_texture_sampler(uint32_t id,int min,int mag,int s,int t) {
+    textureBinds.reset();
     if(Texture* texture=find_texture(id))texture->object=twv::vgl::canonical_sampler_params(min,mag,s,t);
 }
 int gxm_texture_sampler_unit(uint32_t unit,int min,int mag,int s,int t) {
@@ -1959,7 +1974,8 @@ const TwvGpuBackend gxmBackend{
     TwvGpuFeatureUniformSplit|TwvGpuFeatureUniformSplitVerify|TwvGpuFeatureFragmentSplit|TwvGpuFeatureFragmentSplitVerify|
     TwvGpuFeatureUniformDirect|TwvGpuFeatureUniformDirectVerify|TwvGpuFeatureDrawSplit|
     TwvGpuFeatureSubmitThread|TwvGpuFeatureSubmitVerify|
-    TwvGpuFeatureDrawMerge|TwvGpuFeatureDrawMergeVerify}; // the merge is in the dispatch layer, offered with GXM
+    TwvGpuFeatureDrawMerge|TwvGpuFeatureDrawMergeVerify|
+    TwvGpuFeatureTextureBindCache}; // texture descriptor cache is opt-in, GXM only
 } // namespace
 extern "C" const TwvGpuBackend* twv_gpu_backend_gxm(void) {return &gxmBackend;}
 // Settings page (ui/settings_screen.hpp): the FPS counter on or off, at any time (kept for gxm_init
