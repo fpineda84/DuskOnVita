@@ -1,0 +1,64 @@
+Vita Stage 4 experimental: predecode immutable register-only GX display lists once;
+replay their operations without the FIFO byte parser on future calls. Unsupported
+commands retain the original Aurora process path, with a runtime on/off switch.
+
+--- a/lib/gx/command_processor.cpp
++++ b/lib/gx/command_processor.cpp
+@@ -14,6 +14,7 @@
+ #include <tracy/Tracy.hpp>
+ #if defined(__vita__)
+ #include <xxhash.h>
++#include "gfx_vgl/static_dl_replay.hpp"
+ #endif
+ 
+ #include <algorithm>
+@@ -230,6 +231,8 @@
+ // whose bytes changed between the call and its processing.
+ extern "C" void twv_gfx_static_dl(const u8* list, u32 size, u32 id) noexcept __attribute__((weak));
+ extern "C" void twv_gfx_static_dl_mismatch() noexcept __attribute__((weak));
++extern "C" int twv_vita_static_dl_replay_mode() noexcept __attribute__((weak));
++extern "C" void twv_vita_static_dl_replay_note(unsigned,unsigned) noexcept __attribute__((weak));
+ // The same backend: an array base load (GX_VA_POS-based attribute), before the unchanged-array check,
+ // so it learns where every load came from (a static list's or not).
+ extern "C" void twv_gfx_array_base(u32 attr) noexcept __attribute__((weak));
+@@ -1158,7 +1161,40 @@
+     if (twv_gx_overlap_read) {
+       twv_gx_overlap_read(2, list, size);
+     }
++#if defined(__vita__) && TWV_VITA_GX_FAST_DECODE && !TWV_GX_DECODE_REF
++    bool decoded = false;
++    if (!hash && id && twv_vita_static_dl_replay_mode && twv_vita_static_dl_replay_mode() && gx_fast_decode_enabled()) {
++      static twv::vita::StaticDlReplay<> microOps;
++      const auto answer = microOps.run(list, size, id, [&](const twv::vita::StaticDlOp& op, const u8* bytes) {
++        switch (op.kind) {
++        case twv::vita::StaticDlOpKind::BP:
++          if (!bp_write_unchanged(op.value)) {
++            if (reg_repeats_on() && bp_tev_reg_repeat(op.value)) bp_tev_repeat_done(op.value);
++            else handle_bp(op.value);
++          }
++          break;
++        case twv::vita::StaticDlOpKind::CP:
++          if (!cp_write_unchanged(op.cpRegister, op.value)) handle_cp(op.cpRegister, op.value);
++          break;
++        case twv::vita::StaticDlOpKind::XF: {
++          const auto payload = std::span<const u8>(bytes + op.dataOffset, unsigned(op.xfWords) * 4);
++          if (op.xfWords != 1 || !xf_write_unchanged(op.xfAddress, read_bits<u32>(payload.data()))) {
++            if (reg_repeats_on() && xf_light_repeat(op.xfAddress, payload.data(), op.xfWords))
++              xf_light_repeat_done(op.xfAddress, payload);
++            else handle_xf(op.xfAddress, payload);
++          }
++          break;
++        }
++        }
++      });
++      decoded = answer.replayed();
++      if (twv_vita_static_dl_replay_note)
++        twv_vita_static_dl_replay_note(unsigned(answer.code), answer.operations);
++    }
++    if (!decoded) process(list, size);
++#else
+     process(list, size);
++#endif
+     if (twv_gfx_static_dl) {
+       twv_gfx_static_dl(nullptr, 0, 0);
+     }

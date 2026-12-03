@@ -32,6 +32,10 @@
 #include <strings.h>
 #include <sys/stat.h>
 
+namespace { int sStaticDlReplayMode = 0; }
+// Strong C-ABI hook used only by the GX worker's experimental static-list cache.
+// Changed only during startup, before the GX worker starts.
+extern "C" int twv_vita_static_dl_replay_mode() noexcept { return sStaticDlReplayMode; }
 int game_main(int argc, char* argv[]); // Dusklight, built with int-sized enums; plain types only
 // Plain integer C ABI across SDK short-enum / game int-enum domains.
 extern "C" int twv_vita_stream_decode_select(int enabled) __attribute__((weak));
@@ -588,6 +592,7 @@ int main(int, char**) {
     int placeAngle = 0;
     // --vita-fast-present-bg=off|on (runtime/visual_skips.hpp, patches/dusklight/0058).
     int presentBgChoice = -1;
+    int staticDlReplayChoice = -1; // Stage 4, opt-in; off by default
     // --vita-fast-particle-palette=off|on (runtime/visual_skips.hpp, patches/dusklight/0059).
     int particlePaletteChoice = -1;
     // --vita-crowd=full|half|low (runtime/visual_skips.hpp); settingsCrowd: the settings page's level.
@@ -650,6 +655,10 @@ int main(int, char**) {
                     argsError("--vita-fast-present-bg needs off or on, once");
                     argsExit();
                 }
+                continue;
+            }
+            if (const int choice = wordOption(token, "--vita-static-dl-replay=", "off", "on", staticDlReplayChoice)) {
+                if (choice < 0) { argsError("--vita-static-dl-replay needs off or on, once"); argsExit(); }
                 continue;
             }
             if (std::strncmp(token, "--vita-place=", 13) == 0) {
@@ -861,6 +870,8 @@ int main(int, char**) {
             twv::vita::telemetryText("extra_arg", token);
         }
         argsToken = nullptr; // later errors are about the combination, not one option
+        sStaticDlReplayMode = staticDlReplayChoice == 1;
+        twv::vita::telemetryEvent("gx_static_dl_replay_mode",sStaticDlReplayMode);
     }
     // The player's port settings (runtime/vita_settings.hpp, written by the settings page): defaults
     // below args.txt, which wins option by option. A sequence.txt run (bench and test lines) ignores

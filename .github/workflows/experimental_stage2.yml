@@ -27,12 +27,16 @@ jobs:
           TWV_JOBS: "3"
           TWV_WORK: ${{ runner.temp }}/twilight-vita-perf-work
         run: bash tools/vita_perf_build.sh
+      - name: Give the VPK a unique filename for this build
+        if: success()
+        run: |
+          cp build-vita-perf/twilight_vita.vpk "build-vita-perf/twilight_vita_build${{ github.run_number }}.vpk"
       - name: Upload experimental VPK
         if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: DuskOnVita-TextureBindCache-Experimental
-          path: build-vita-perf/twilight_vita.vpk
+          name: DuskOnVita-Build-${{ github.run_number }}
+          path: build-vita-perf/twilight_vita_build*.vpk
           if-no-files-found: error
       - name: Upload build log on failure
         if: failure()

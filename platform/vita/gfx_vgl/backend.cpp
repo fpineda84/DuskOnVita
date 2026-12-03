@@ -74,7 +74,15 @@ struct DrawSplit {
  // the colour registers, or anything else.
  uint64_t smallMatrixOnly=0,smallMatrixColour=0,smallOther=0,matrixRuns=0;
  bool previousMatrix=false;
-} sDrawSplit;
+ } sDrawSplit;
+// Stage 4: note replayed immutable GX state lists without emitting a log entry per list.
+std::atomic<uint64_t> sDlReplayed{0},sDlCompiled{0},sDlUnsupported{0},sDlReplayOps{0};
+}
+extern "C" void twv_vita_static_dl_replay_note(unsigned code,unsigned commands) noexcept {
+    if(code==2) {sDlReplayed.fetch_add(1,std::memory_order_relaxed);
+                 sDlReplayOps.fetch_add(commands,std::memory_order_relaxed);}
+    else if(code==1) sDlCompiled.fetch_add(1,std::memory_order_relaxed);
+    else if(code==3) sDlUnsupported.fetch_add(1,std::memory_order_relaxed);
 }
 // gfx_vgl/pipeline_fast.cpp: whether the last pipeline_ref call returned `pipeline` for `config`.
 extern "C" int twv_vita_pipeline_ref_resolved(uint32_t pipeline,const void* config) noexcept __attribute__((weak));
@@ -442,6 +450,10 @@ void end_frame() noexcept {
   twv::vita::telemetryEvent("gfx_shadow_image_skip_explicit",vgl::shadowImageSkipControl.selected());
   twv::vita::telemetryEvent("gfx_shadow_image_skip_enabled",vgl::shadowImageSkipControl.enabled());
   twv::vita::telemetryEvent("gfx_offscreen_draw_supported",vgl::OffscreenDrawSupported);
+  twv::vita::telemetryEvent("gx_static_dl_replay_hits",sDlReplayed.load(std::memory_order_relaxed));
+  twv::vita::telemetryEvent("gx_static_dl_replay_ops",sDlReplayOps.load(std::memory_order_relaxed));
+  twv::vita::telemetryEvent("gx_static_dl_replay_compiled",sDlCompiled.load(std::memory_order_relaxed));
+  twv::vita::telemetryEvent("gx_static_dl_replay_unsupported",sDlUnsupported.load(std::memory_order_relaxed));
   vgl::geometry_cache_report();
   sCpuCostProbe.report(vgl::frame_count,[](const char* key,uint64_t value) {
    twv::vita::telemetryEvent(key,value);
