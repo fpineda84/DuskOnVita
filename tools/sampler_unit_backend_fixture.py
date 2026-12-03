@@ -469,6 +469,40 @@ def audited(original):
         expected = expected.replace(old, new, 1)
     return program_retry_receipts(expected)
 
+
+def strip_stage4(source):
+    """Remove only the exact, audited Stage 4 telemetry additions."""
+    extra = """ } sDrawSplit;
+// Stage 4: note replayed immutable GX state lists without emitting a log entry per list.
+std::atomic<uint64_t> sDlReplayed{0},sDlCompiled{0},sDlUnsupported{0},sDlReplayOps{0};
+}
+extern "C" void twv_vita_static_dl_replay_note(unsigned code,unsigned commands) noexcept {
+    if(code==2) {sDlReplayed.fetch_add(1,std::memory_order_relaxed);
+                 sDlReplayOps.fetch_add(commands,std::memory_order_relaxed);}
+    else if(code==1) sDlCompiled.fetch_add(1,std::memory_order_relaxed);
+    else if(code==3) sDlUnsupported.fetch_add(1,std::memory_order_relaxed);
+}
+"""
+    original = "} sDrawSplit;\n}\n"
+    if source.count(extra) != 1:
+        raise SystemExit("Stage 4 reporting block changed")
+    source = source.replace(extra, original, 1)
+
+    anchor = '  twv::vita::telemetryEvent("gfx_offscreen_draw_supported",vgl::OffscreenDrawSupported);\n'
+    additions = "".join(
+        f'  twv::vita::telemetryEvent("{key}",{value}.load(std::memory_order_relaxed));\n'
+        for key, value in [
+            ("gx_static_dl_replay_hits", "sDlReplayed"),
+            ("gx_static_dl_replay_ops", "sDlReplayOps"),
+            ("gx_static_dl_replay_compiled", "sDlCompiled"),
+            ("gx_static_dl_replay_unsupported", "sDlUnsupported"),
+        ]
+    )
+    if source.count(anchor + additions) != 1:
+        raise SystemExit("Stage 4 counters changed")
+    return source.replace(anchor + additions, anchor, 1)
+
+
 def sha(data):
     return hashlib.sha256(data).hexdigest()
 
@@ -510,7 +544,7 @@ def main():
     original = baseline_bytes.decode()
     candidate_path = args.candidate_source or args.repo_root / RELATIVE
     candidate = candidate_path.read_text()
-    if original.count(OLD) != 1 or candidate != audited(original):
+    if original.count(OLD) != 1 or strip_stage4(candidate) != audited(original):
         raise SystemExit('Candidate differs from the audited C03 replacement, G2 insertions and off-screen edits')
     output = args.output_dir
     output.mkdir(parents=True, exist_ok=True)
