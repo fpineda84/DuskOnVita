@@ -1,0 +1,169 @@
+Vita Stage 5 experimental mixed GX list tape: decode exact command boundaries
+once for static lists containing both state changes and geometry. On reuse,
+BP/CP/XF operations avoid FIFO parsing, while draw commands still enter the
+original Aurora geometry path; side-effecting operations stay in Aurora.
+Unknown/oversized/nested lists and dynamic stride mismatches retain the original
+interpreter. Opt-in via existing --vita-static-dl-replay=on.
+
+--- a/lib/gx/command_processor.cpp
++++ b/lib/gx/command_processor.cpp
+@@ -15,6 +15,7 @@
+ #if defined(__vita__)
+ #include <xxhash.h>
+ #include "gfx_vgl/static_dl_replay.hpp"
++#include "gfx_vgl/mixed_static_dl.hpp"
+ #endif
+ 
+ #include <algorithm>
+@@ -406,9 +407,13 @@
+   }
+ }
+ 
++#if defined(__vita__)
++static twv::vita::MixedStaticDlCache<>::Entry* sMixedDlRecord = nullptr;
++#endif
+ static ProcessResult process_fast(const u8* data, u32 size) noexcept {
+   u32 pos = 0;
+   while (pos != size) {
++    const u32 mixedDlStart=pos;
+     const u8* const p = data + pos;
+     const u32 avail = size - pos;
+     const u32 op = p[0] >> 3;
+@@ -489,6 +494,16 @@
+       drawDone = process_command(reader, data, size);
+       pos = static_cast<u32>(reader.offset());
+     }
++#if defined(__vita__)
++    if (sMixedDlRecord) {
++      if (sMixedDlRecord->address != data || sMixedDlRecord->size != size)
++        sMixedDlRecord->rejected = true; // nested list; never replay this trace
++      else {
++        twv::vita::MixedStaticDlCache<>::record(sMixedDlRecord,data,mixedDlStart,pos);
++        if(drawDone) sMixedDlRecord->rejected = true;
++      }
++    }
++#endif
+     if (drawDone) {
+       return {pos, true};
+     }
+@@ -1162,38 +1177,92 @@
+       twv_gx_overlap_read(2, list, size);
+     }
+ #if defined(__vita__) && TWV_VITA_GX_FAST_DECODE && !TWV_GX_DECODE_REF
+-    bool decoded = false;
+-    if (!hash && id && twv_vita_static_dl_replay_mode && twv_vita_static_dl_replay_mode() && gx_fast_decode_enabled()) {
+-      static twv::vita::StaticDlReplay<> microOps;
+-      const auto answer = microOps.run(list, size, id, [&](const twv::vita::StaticDlOp& op, const u8* bytes) {
+-        switch (op.kind) {
+-        case twv::vita::StaticDlOpKind::BP:
+-          if (!bp_write_unchanged(op.value)) {
+-            if (reg_repeats_on() && bp_tev_reg_repeat(op.value)) bp_tev_repeat_done(op.value);
+-            else handle_bp(op.value);
++    bool decoded=false;
++    if (!hash && id && twv_vita_static_dl_replay_mode &&
++        twv_vita_static_dl_replay_mode() && gx_fast_decode_enabled()) {
++      static twv::vita::MixedStaticDlCache<> tape;
++      auto* entry=tape.find(list,size,id);
++      if (!entry) {
++        // First use is the *unchanged* Aurora renderer. Record command boundaries
++        // after Aurora itself parses them, including draws with dynamic GX strides.
++        entry=tape.prepare(list,size,id);
++        auto* previous=sMixedDlRecord;
++        sMixedDlRecord=entry;
++        process(list,size);
++        sMixedDlRecord=previous;
++        twv::vita::MixedStaticDlCache<>::finish(entry,size,false);
++        if (twv_vita_static_dl_replay_note)
++          twv_vita_static_dl_replay_note(entry && !entry->rejected ? 1u : 3u,
++                                         entry ? entry->stateOps : 0u);
++        decoded=true;
++      } else if (entry->rejected) {
++        // An unsupported or oversized list always takes the original path.
++        process(list,size);
++        decoded=true;
++      } else if(entry->complete) {
++        uint32_t through=0,fastStates=0;
++        for(const auto& op:entry->commands) {
++          const u8* cmd=list+op.offset;
++          switch(op.kind) {
++          case twv::vita::MixedDlKind::Nop: break;
++          case twv::vita::MixedDlKind::BP: {
++            const u32 value=read_bits<u32>(cmd+1);
++            if (!bp_write_unchanged(value)) {
++              if (reg_repeats_on() && bp_tev_reg_repeat(value)) bp_tev_repeat_done(value);
++              else handle_bp(value);
++            }
++            ++fastStates;
++            break;
+           }
+-          break;
+-        case twv::vita::StaticDlOpKind::CP:
+-          if (!cp_write_unchanged(op.cpRegister, op.value)) handle_cp(op.cpRegister, op.value);
+-          break;
+-        case twv::vita::StaticDlOpKind::XF: {
+-          const auto payload = std::span<const u8>(bytes + op.dataOffset, unsigned(op.xfWords) * 4);
+-          if (op.xfWords != 1 || !xf_write_unchanged(op.xfAddress, read_bits<u32>(payload.data()))) {
+-            if (reg_repeats_on() && xf_light_repeat(op.xfAddress, payload.data(), op.xfWords))
+-              xf_light_repeat_done(op.xfAddress, payload);
+-            else handle_xf(op.xfAddress, payload);
++          case twv::vita::MixedDlKind::CP: {
++            const u8 addr=cmd[1];const u32 value=read_bits<u32>(cmd+2);
++            if (!cp_write_unchanged(addr,value)) handle_cp(addr,value);
++            ++fastStates;
++            break;
+           }
+-          break;
++          case twv::vita::MixedDlKind::XF: {
++            const u32 header=read_bits<u32>(cmd+1);
++            const u32 words=(header>>16)+1;
++            const u16 addr=u16(header);
++            const auto payload=std::span<const u8>(cmd+5,words*4);
++            if (words!=1 || !xf_write_unchanged(addr,read_bits<u32>(payload.data()))) {
++              if (reg_repeats_on() && xf_light_repeat(addr,payload.data(),words))
++                xf_light_repeat_done(addr,payload);
++              else handle_xf(addr,payload);
++            }
++            ++fastStates;
++            break;
++          }
++          case twv::vita::MixedDlKind::Draw: {
++            // The same immutable bytes can be rendered with a *different* VCD/VAT
++            // state. Validate the draw's byte length against the live GX stride
++            // before bypassing the command parser. On mismatch, continue with
++            // Aurora's original parser from this exact offset (no repeated side
++            // effects for the already-replayed prefix).
++            const GXVtxFmt fmt=static_cast<GXVtxFmt>(cmd[0]&CP_VAT_MASK);
++            const u32 vertices=(u32(cmd[1])<<8)|cmd[2];
++            const u32 stride=g_gxState.lastVtxFmt==fmt ? g_gxState.lastVtxSize : calc_vtx_size(fmt);
++            if (u64(vertices)*stride+3u != op.bytes) goto mixed_dl_remainder;
++            ByteReader reader{{cmd+1,op.bytes-1}};
++            handle_draw(cmd[0],reader); // same vertex decoding, same draw state
++            break;
++          }
++          case twv::vita::MixedDlKind::Raw:
++            process(cmd,op.bytes); // indexed matrices, Aurora commands, etc.
++            break;
++          }
++          through=op.offset+op.bytes;
+         }
+-        }
+-      });
+-      decoded = answer.replayed();
+-      if (twv_vita_static_dl_replay_note)
+-        twv_vita_static_dl_replay_note(unsigned(answer.code), answer.operations);
+-    }
+-    if (!decoded) process(list, size);
++      mixed_dl_remainder:
++        if (through<size) process(list+through,size-through);
++        if (twv_vita_static_dl_replay_note)
++          twv_vita_static_dl_replay_note(2u,fastStates);
++        decoded=true;
++      }
++    }
++    if (!decoded) process(list,size);
+ #else
+-    process(list, size);
++    process(list,size);
+ #endif
+     if (twv_gfx_static_dl) {
+       twv_gfx_static_dl(nullptr, 0, 0);

@@ -769,6 +769,10 @@ ${CXX:-g++} -std=c++20 -O2 -Wall -Wextra -Werror -I "$repo/platform/vita" \
 ${CXX:-g++} -std=c++20 -O2 -Wall -Wextra -Werror -pthread -I "$repo/platform/vita" \
   "$repo/tests/static_dl_replay_test.cpp" -o "$out/static_dl_replay_test"
 "$out/static_dl_replay_test"
+# Stage 5: mixed static GX display lists with draws and state commands.
+${CXX:-g++} -std=c++20 -O2 -Wall -Wextra -Werror -I "$repo/platform/vita" \
+  "$repo/tests/mixed_static_dl_test.cpp" -o "$out/mixed_static_dl_test"
+"$out/mixed_static_dl_test"
 # The draw merge's hold (gfx_vgl/draw_merge.hpp, --vita-gxm-draw-merge): every quad and triangle
 # reaches the backend once, in order, with its state and sampler-unit requests.
 ${CXX:-g++} -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined   -I "$repo/platform/vita" "$repo/tests/draw_merge_test.cpp" -o "$out/draw_merge_test"
